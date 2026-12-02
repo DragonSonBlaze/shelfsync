@@ -1,0 +1,140 @@
+name: shelfsync
+
+x-shelfsync-image: &shelfsync-image
+  build: .
+  image: shelfsync:dev
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://shelfsync:shelfsync@postgres:5432/shelfsync
+  REDIS_URL: redis://redis:6379/0
+
+x-sim-healthcheck: &sim-healthcheck
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/inventory', timeout=3)"]
+  interval: 2s
+  timeout: 5s
+  retries: 30
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: shelfsync
+      POSTGRES_PASSWORD: shelfsync
+      POSTGRES_DB: shelfsync
+    ports:
+      - "5440:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shelfsync -d shelfsync"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7
+    ports:
+      - "6390:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *shelfsync-image
+    command: ["shelfsync", "migrate"]
+    environment: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *shelfsync-image
+    command: ["shelfsync", "api"]
+    environment: *app-env
+    ports:
+      - "8100:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=3)"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  order-worker:
+    <<: *shelfsync-image
+    command: ["shelfsync", "order-worker"]
+    environment: *app-env
+    deploy:
+      replicas: 2
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  push-worker:
+    <<: *shelfsync-image
+    command: ["shelfsync", "push-worker"]
+    environment: *app-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      sim-a:
+        condition: service_healthy
+      sim-b:
+        condition: service_healthy
+      sim-c:
+        condition: service_healthy
+    restart: unless-stopped
+
+  sim-a:
+    <<: *shelfsync-image
+    command: ["channel-sim"]
+    environment:
+      SIM_CHANNEL_ID: a
+      SIM_WEBHOOK_URL: http://api:8000/webhooks/a
+      SIM_WEBHOOK_SECRET: whsec_a
+      SIM_SEED: "1"
+    ports:
+      - "8111:8000"
+    healthcheck: *sim-healthcheck
+    restart: unless-stopped
+
+  sim-b:
+    <<: *shelfsync-image
+    command: ["channel-sim"]
+    environment:
+      SIM_CHANNEL_ID: b
+      SIM_WEBHOOK_URL: http://api:8000/webhooks/b
+      SIM_WEBHOOK_SECRET: whsec_b
+      SIM_SEED: "2"
+    ports:
+      - "8112:8000"
+    healthcheck: *sim-healthcheck
+    restart: unless-stopped
+
+  sim-c:
+    <<: *shelfsync-image
+    command: ["channel-sim"]
+    environment:
+      SIM_CHANNEL_ID: c
+      SIM_WEBHOOK_URL: http://api:8000/webhooks/c
+      SIM_WEBHOOK_SECRET: whsec_c
+      SIM_SEED: "3"
+    ports:
+      - "8113:8000"
+    healthcheck: *sim-healthcheck
+    restart: unless-stopped
+
+volumes:
+  pgdata:
